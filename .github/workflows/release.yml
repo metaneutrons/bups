@@ -256,13 +256,13 @@ jobs:
           pattern: bin-*
           path: bin
       - run: rustup show
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deb
       # cargo-sbom has no manifest in taiki-e/install-action, so it is built
       # from a pinned version rather than pulled from a moving tag.
       - run: cargo install cargo-sbom --version 0.10.0 --locked
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Build the archives
         env:
@@ -372,7 +372,7 @@ jobs:
         with:
           name: dist
           path: dist
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Every payload has an SBOM and a signature bundle
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
@@ -421,7 +421,7 @@ jobs:
         with:
           name: dist
           path: dist
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Homebrew formula
         env:
@@ -649,7 +649,7 @@ jobs:
       # metaneutrons/homebrew-tap.
       - name: Mint a tap token from the Homebrew App
         id: tap-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
           private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
@@ -745,7 +745,7 @@ jobs:
       - name: Mint a token from the archive dispatch App
         if: steps.channels.outputs.apt == 'true'
         id: archive-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
@@ -790,7 +790,7 @@ jobs:
         with:
           name: release
           path: release
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: The draft must not already be published
         env:
           GH_TOKEN: ${{ github.token }}
@@ -884,7 +884,7 @@ jobs:
       # revokes the token in its post step, so it does not outlive the job.
       - name: Mint a tap token from the Homebrew App
         id: tap-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
           private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
@@ -1100,7 +1100,7 @@ jobs:
       # more than knocking requires. The App is granted exactly Actions write.
       - name: Mint a token from the archive dispatch App
         id: archive-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}

@@ -11,6 +11,19 @@ pub const BROTHER_VENDOR_ID: u16 = 0x04f9;
 /// an untested model that does not is the likely cause of an open failure.
 pub const USB_INTERFACE: u8 = 0;
 pub const USB_TIMEOUT_MS: u64 = 2000;
+/// How long a single data chunk may take to complete. A printer prints while
+/// it receives, and NAKs every chunk once its buffer is full until it has
+/// drained one: a long label keeps a chunk waiting for seconds at a time.
+/// Waiting longer cannot corrupt a job, giving up can: the chunk is part of
+/// the raster, there is no way to skip it. Much longer than
+/// [`USB_TIMEOUT_MS`], which guards the short commands of the status path.
+pub const USB_DATA_TIMEOUT_MS: u64 = 15_000;
+/// How long a printer may take to answer after a job was cut off mid-stream
+/// before it is declared wedged and re-initialised. One that received a
+/// whole job before the client aborted keeps printing it — a QL-570 prints
+/// about 110 mm/s and answers once it is done — while one that received
+/// half a raster answers nothing forever, see [`crate::server::tcp`].
+pub const RECOVER_AFTER_ABORT_S: u64 = 90;
 pub const USB_EP_OUT: u8 = 0x02;
 pub const USB_EP_IN: u8 = 0x81;
 pub const USB_READ_SIZE: usize = 32;

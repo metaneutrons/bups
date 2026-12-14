@@ -17,8 +17,9 @@ use tracing::{debug, trace, warn};
 
 use crate::config::{
     BROTHER_VENDOR_ID, INIT_CMD, INVALIDATE_CMD, STATUS_MAGIC, STATUS_POLL_TIMEOUT_MS,
-    STATUS_REQUEST, USB_EP_IN, USB_EP_OUT, USB_INTERFACE, USB_READ_BUFFER, USB_READ_RETRIES,
-    USB_READ_SIZE, USB_READ_TIMEOUT_MS, USB_STATUS_DELAY_MS, USB_TIMEOUT_MS, USB_WRITE_CHUNK,
+    STATUS_REQUEST, USB_DATA_TIMEOUT_MS, USB_EP_IN, USB_EP_OUT, USB_INTERFACE, USB_READ_BUFFER,
+    USB_READ_RETRIES, USB_READ_SIZE, USB_READ_TIMEOUT_MS, USB_STATUS_DELAY_MS, USB_TIMEOUT_MS,
+    USB_WRITE_CHUNK,
 };
 use crate::error::{Error, Result};
 use crate::usb::Device;
@@ -149,6 +150,9 @@ impl Printer {
     // -- Async wrappers (dispatch blocking USB I/O off the runtime) --
 
     /// Write data to printer (chunked for QL compatibility).
+    ///
+    /// A chunk may sit unaccepted for a long time: the printer NAKs while it
+    /// prints, see [`crate::config::USB_DATA_TIMEOUT_MS`].
     pub async fn write(&self, data: &[u8]) -> Result<()> {
         let ep = Arc::clone(&self.ep_out);
         let data = data.to_vec();
@@ -157,7 +161,7 @@ impl Printer {
             for chunk in data.chunks(USB_WRITE_CHUNK) {
                 trace!(len = chunk.len(), "USB write");
                 ep.submit(chunk.to_vec().into());
-                match ep.wait_next_complete(Duration::from_millis(USB_TIMEOUT_MS)) {
+                match ep.wait_next_complete(Duration::from_millis(USB_DATA_TIMEOUT_MS)) {
                     Some(c) if c.status.is_err() => {
                         return Err(Error::Transfer(format!("{:?}", c.status)));
                     }
@@ -253,5 +257,15 @@ impl Printer {
         self.write(&STATUS_REQUEST).await?;
         tokio::time::sleep(Duration::from_millis(USB_STATUS_DELAY_MS)).await;
         self.read_raw().await
+    }
+
+    /// Reset the printer's receive phase, the same sequence every
+    /// [`Printer::open`] sends. A client that aborted mid-job leaves the
+    /// printer mid-raster, where it answers nothing: this is what turns it
+    /// back into one that does, rather than waiting for the health loop to
+    /// find it a reconnect interval later.
+    pub async fn reinit(&self) -> Result<()> {
+        self.write(&INVALIDATE_CMD).await?;
+        self.write(&INIT_CMD).await
     }
 }

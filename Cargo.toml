@@ -51,7 +51,7 @@ thiserror = "2"
 bitflags = "2"
 
 [target.'cfg(unix)'.dependencies]
-syslog-tracing = "0.3"
+syslog-tracing = "0.4"
 libc = "0.2"
 
 # Debian packaging. The archive at deb.metaneutrons.cc reads package, version

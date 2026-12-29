@@ -11,6 +11,11 @@ pub const BROTHER_VENDOR_ID: u16 = 0x04f9;
 /// an untested model that does not is the likely cause of an open failure.
 pub const USB_INTERFACE: u8 = 0;
 pub const USB_TIMEOUT_MS: u64 = 2000;
+/// How long a chunk of print data may take. A printer prints while it receives
+/// and accepts nothing while its buffer is full, so a long label can keep a
+/// chunk waiting for seconds. Giving up cuts the raster off. The short commands
+/// of the status path stay at [`USB_TIMEOUT_MS`].
+pub const USB_DATA_TIMEOUT_MS: u64 = 15_000;
 pub const USB_EP_OUT: u8 = 0x02;
 pub const USB_EP_IN: u8 = 0x81;
 pub const USB_READ_SIZE: usize = 32;
@@ -62,8 +67,8 @@ pub const TCP_PORT: u16 = 9100;
 pub const SNMP_PORT: u16 = 161;
 pub const TCP_BUFFER_SIZE: usize = 8192;
 pub const SNMP_BUFFER_SIZE: usize = 1024;
-/// One short look at the IN endpoint after a write, to forward status the
-/// printer volunteered. Deliberately not the retry loop of `read_raw`: during
+/// One short look at the IN endpoint after a write, to log status the printer
+/// volunteered. Deliberately not the retry loop of `read_raw`: during
 /// a raster transfer the printer sends nothing, so ten attempts at 500 ms each
 /// would cost five seconds per 8 KiB chunk.
 pub const STATUS_POLL_TIMEOUT_MS: u64 = 20;

@@ -11,14 +11,15 @@
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use nusb::transfer::{Bulk, In, Out};
+use nusb::transfer::{Buffer, Bulk, BulkOrInterrupt, Completion, EndpointDirection, In, Out};
 use nusb::{Endpoint, MaybeFuture};
 use tracing::{debug, trace, warn};
 
 use crate::config::{
     BROTHER_VENDOR_ID, INIT_CMD, INVALIDATE_CMD, STATUS_MAGIC, STATUS_POLL_TIMEOUT_MS,
-    STATUS_REQUEST, USB_EP_IN, USB_EP_OUT, USB_INTERFACE, USB_READ_BUFFER, USB_READ_RETRIES,
-    USB_READ_SIZE, USB_READ_TIMEOUT_MS, USB_STATUS_DELAY_MS, USB_TIMEOUT_MS, USB_WRITE_CHUNK,
+    STATUS_REQUEST, USB_DATA_TIMEOUT_MS, USB_EP_IN, USB_EP_OUT, USB_INTERFACE, USB_READ_BUFFER,
+    USB_READ_RETRIES, USB_READ_SIZE, USB_READ_TIMEOUT_MS, USB_STATUS_DELAY_MS, USB_TIMEOUT_MS,
+    USB_WRITE_CHUNK,
 };
 use crate::error::{Error, Result};
 use crate::usb::Device;
@@ -38,14 +39,32 @@ pub fn list_printers() -> Vec<(&'static str, String)> {
         .collect()
 }
 
+/// What the printer needs of a USB endpoint, so that tests can stand in for the
+/// hardware.
+pub trait Pipe: Send {
+    fn submit(&mut self, buffer: Buffer);
+    /// `None` on a timeout. The transfer stays pending then.
+    fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion>;
+}
+
+impl<T: BulkOrInterrupt + Send, D: EndpointDirection + Send> Pipe for Endpoint<T, D> {
+    fn submit(&mut self, buffer: Buffer) {
+        Self::submit(self, buffer);
+    }
+
+    fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
+        Self::wait_next_complete(self, timeout)
+    }
+}
+
 /// USB printer handle.
 ///
 /// Endpoints are wrapped in `Arc<StdMutex<..>>` so they can be moved
 /// into `spawn_blocking` closures.
 pub struct Printer {
     device: Device,
-    ep_out: Arc<StdMutex<Endpoint<Bulk, Out>>>,
-    ep_in: Arc<StdMutex<Endpoint<Bulk, In>>>,
+    ep_out: Arc<StdMutex<dyn Pipe>>,
+    ep_in: Arc<StdMutex<dyn Pipe>>,
     serial: String,
 }
 
@@ -122,6 +141,17 @@ impl Printer {
         Ok(printer)
     }
 
+    /// A printer without hardware.
+    #[cfg(test)]
+    pub fn simulated(sim: &crate::usb::sim::Sim) -> Self {
+        Self {
+            device: Device::Ql570,
+            ep_out: Arc::new(StdMutex::new(sim.pipe_out())),
+            ep_in: Arc::new(StdMutex::new(sim.pipe_in())),
+            serial: "simulated".into(),
+        }
+    }
+
     // -- Sync helpers (used during init only) --
 
     fn write_sync(&self, data: &[u8]) -> Result<()> {
@@ -148,8 +178,15 @@ impl Printer {
 
     // -- Async wrappers (dispatch blocking USB I/O off the runtime) --
 
-    /// Write data to printer (chunked for QL compatibility).
+    /// Write print data. The printer may take its time with it, see
+    /// [`USB_DATA_TIMEOUT_MS`].
     pub async fn write(&self, data: &[u8]) -> Result<()> {
+        self.write_within(data, Duration::from_millis(USB_DATA_TIMEOUT_MS))
+            .await
+    }
+
+    /// Write in chunks, for QL compatibility. The timeout applies to each.
+    async fn write_within(&self, data: &[u8], timeout: Duration) -> Result<()> {
         let ep = Arc::clone(&self.ep_out);
         let data = data.to_vec();
         tokio::task::spawn_blocking(move || {
@@ -157,7 +194,7 @@ impl Printer {
             for chunk in data.chunks(USB_WRITE_CHUNK) {
                 trace!(len = chunk.len(), "USB write");
                 ep.submit(chunk.to_vec().into());
-                match ep.wait_next_complete(Duration::from_millis(USB_TIMEOUT_MS)) {
+                match ep.wait_next_complete(timeout) {
                     Some(c) if c.status.is_err() => {
                         return Err(Error::Transfer(format!("{:?}", c.status)));
                     }
@@ -178,7 +215,6 @@ impl Printer {
         let ep = Arc::clone(&self.ep_in);
         tokio::task::spawn_blocking(move || {
             let mut ep = ep.lock().map_err(|_| Error::MutexPoisoned)?;
-            let _ = ep.clear_halt();
 
             for attempt in 0..USB_READ_RETRIES {
                 ep.submit(vec![0u8; USB_READ_BUFFER].into());
@@ -250,7 +286,8 @@ impl Printer {
     /// of `ESC i S` land in the raster stream otherwise. Callers hold the
     /// printer mutex for as long as they need that guarantee.
     pub async fn read(&self) -> Result<[u8; USB_READ_SIZE]> {
-        self.write(&STATUS_REQUEST).await?;
+        self.write_within(&STATUS_REQUEST, Duration::from_millis(USB_TIMEOUT_MS))
+            .await?;
         tokio::time::sleep(Duration::from_millis(USB_STATUS_DELAY_MS)).await;
         self.read_raw().await
     }

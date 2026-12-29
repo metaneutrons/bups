@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.6](https://github.com/metaneutrons/bups/compare/v0.3.5...v0.3.6) (2026-12-29)
+
+
+### Bug Fixes
+
+* **deps:** update the Rust dependencies ([#89](https://github.com/metaneutrons/bups/issues/89)) ([9c4dddd](https://github.com/metaneutrons/bups/commit/9c4dddd9d3814ae8f7ccb6715a2576e24f0885f5))
+* jobs are cut off when a client closes the connection without reading ([#87](https://github.com/metaneutrons/bups/issues/87)) ([281364e](https://github.com/metaneutrons/bups/commit/281364e29f4496590abb48a49727ffe9d5cc936a))
+
 ## [0.3.5](https://github.com/metaneutrons/bups/compare/v0.3.4...v0.3.5) (2026-09-05)
 
 

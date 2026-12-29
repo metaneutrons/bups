@@ -560,18 +560,26 @@ jobs:
           bash -n channel/PKGBUILD
           grep -q "^sha256sums=('[0-9a-f]\{64\}')$" channel/PKGBUILD \
             || { echo "::error::PKGBUILD carries no real checksum"; exit 1; }
+          # Part of the release, so the AUR gets attested files only. Not named
+          # .SRCINFO: GitHub renames an asset with a leading dot.
+          docker run --rm -v "$PWD/channel/PKGBUILD:/PKGBUILD:ro" \
+            archlinux/archlinux:base-devel@sha256:c3953446016873a756fb7814f10087cac1634c127f7302e80c81c512da796d05 \
+            bash -euc 'useradd -m b; install -o b /PKGBUILD /home/b/PKGBUILD; su b -c "cd ~ && makepkg --printsrcinfo"' \
+            > channel/bups.SRCINFO
+          grep -qx "[[:space:]]pkgver = ${VERSION}" channel/bups.SRCINFO \
+            || { echo "::error::.SRCINFO does not carry ${VERSION}"; exit 1; }
 
       - name: Sign and attest the channel metadata
         env:
           COSIGN_YES: 'true'
         run: |
           set -euo pipefail
-          for f in channel/bups.rb channel/PKGBUILD; do
+          for f in channel/bups.rb channel/PKGBUILD channel/bups.SRCINFO; do
             cosign sign-blob --bundle "${f}.sigstore.json" "$f"
           done
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: 'channel/bups.rb, channel/PKGBUILD'
+          subject-path: 'channel/bups.rb, channel/PKGBUILD, channel/bups.SRCINFO'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: channel
@@ -600,7 +608,7 @@ jobs:
           while IFS= read -r p; do
             printf '%s\n%s.spdx.json\n%s.sigstore.json\n' "$p" "$p" "$p"
           done <<< "$payloads" >> "$expected"
-          printf 'bups.rb\nbups.rb.sigstore.json\nPKGBUILD\nPKGBUILD.sigstore.json\n' >> "$expected"
+          printf 'bups.rb\nbups.rb.sigstore.json\nPKGBUILD\nPKGBUILD.sigstore.json\nbups.SRCINFO\nbups.SRCINFO.sigstore.json\n' >> "$expected"
           sort -o "$expected" "$expected"
 
           actual=$(mktemp)
@@ -625,6 +633,32 @@ jobs:
           path: release/
           if-no-files-found: error
 
+  # Runs for a prerelease tag too, so a test tag qualifies it. With the release
+  # hub the tap checks the formula only after the release is public.
+  qualify-homebrew:
+    name: Install the formula on ${{ matrix.runner }}
+    needs: [metadata, candidate]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - uses: Homebrew/actions/setup-homebrew@61b401267256bb9c047d6d1481b176d5772a0ba7 # 2026.11.23.1
+        with:
+          core: false
+          cask: false
+      - name: Audit, install and test from the candidate
+        env:
+          TAG: ${{ needs.metadata.outputs.tag }}
+        run: scripts/release/test-formula.sh release "$TAG"
+
   # -------------------------------------------------------------------------
   # 6  Channel preflight. Changes nothing, checks access.
   # -------------------------------------------------------------------------
@@ -648,6 +682,7 @@ jobs:
       # grant. Measured on 5 September 2026: the installation covers exactly
       # metaneutrons/homebrew-tap.
       - name: Mint a tap token from the Homebrew App
+        if: vars.HOMEBREW_PUBLISHER != 'release-hub'
         id: tap-token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
         with:
@@ -659,6 +694,7 @@ jobs:
           permission-pull-requests: write
 
       - name: The tap is reachable and writable with that token
+        if: vars.HOMEBREW_PUBLISHER != 'release-hub'
         env:
           GH_TOKEN: ${{ steps.tap-token.outputs.token }}
         run: |
@@ -666,9 +702,39 @@ jobs:
           gh api repos/metaneutrons/homebrew-tap/branches/main --jq .name >/dev/null
           echo "::notice::tap reachable with a freshly minted App token"
 
+      # Channels handed to the release hub need no credential of their own
+      # here, only the right to ask.
+      - name: Mint a token for the release hub
+        id: hub-token
+        if: vars.HOMEBREW_PUBLISHER == 'release-hub' || vars.AUR_PUBLISHER == 'release-hub'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        with:
+          client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
+          private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
+          owner: metaneutrons
+          repositories: release-hub
+          permission-actions: write
+
+      - name: The release hub workflows are active
+        if: steps.hub-token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.hub-token.outputs.token }}
+          HOMEBREW_PUBLISHER: ${{ vars.HOMEBREW_PUBLISHER }}
+          AUR_PUBLISHER: ${{ vars.AUR_PUBLISHER }}
+        run: |
+          set -euo pipefail
+          workflows=()
+          [ "$HOMEBREW_PUBLISHER" != release-hub ] || workflows+=(publish-homebrew.yml)
+          [ "$AUR_PUBLISHER" != release-hub ] || workflows+=(publish-aur.yml)
+          for workflow in "${workflows[@]}"; do
+            state=$(gh api "repos/metaneutrons/release-hub/actions/workflows/$workflow" --jq .state)
+            [ "$state" = active ] || { echo "::error::$workflow is $state, not active"; exit 1; }
+          done
+
       - name: Decide which of the optional channels are configured
         id: channels
         env:
+          AUR_PUBLISHER: ${{ vars.AUR_PUBLISHER }}
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           AUR_SSH_KNOWN_HOSTS: ${{ vars.AUR_SSH_KNOWN_HOSTS }}
           ARCHIVE_DISPATCH_CLIENT_ID: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
@@ -706,7 +772,11 @@ jobs:
           # echo "aur=$(decide ...)" a failure of decide is swallowed, because
           # the exit status would be echo's, and a half-configured channel
           # would then continue regardless.
-          aur=$(decide AUR "${aur_names[@]}")
+          if [ "$AUR_PUBLISHER" = release-hub ]; then
+            aur=false
+          else
+            aur=$(decide AUR "${aur_names[@]}")
+          fi
           apt=$(decide APT "${apt_names[@]}")
           echo "aur=$aur" >> "$GITHUB_OUTPUT"
           echo "apt=$apt" >> "$GITHUB_OUTPUT"
@@ -769,11 +839,12 @@ jobs:
   # -------------------------------------------------------------------------
   stage:
     name: Stage the release
-    needs: [metadata, candidate, preflight]
+    needs: [metadata, candidate, qualify-homebrew, preflight]
     if: >-
       !cancelled()
       && needs.metadata.result == 'success'
       && needs.candidate.result == 'success'
+      && needs.qualify-homebrew.result == 'success'
       && (
         (needs.metadata.outputs.is_prerelease == 'true'
           && needs.preflight.result == 'skipped')
@@ -870,7 +941,7 @@ jobs:
   publish-homebrew:
     name: Publish to the Homebrew tap
     needs: [metadata, stage]
-    if: ${{ needs.metadata.outputs.is_prerelease == 'false' }}
+    if: ${{ needs.metadata.outputs.is_prerelease == 'false' && vars.HOMEBREW_PUBLISHER != 'release-hub' }}
     runs-on: ubuntu-24.04
     environment: release
     steps:
@@ -983,13 +1054,7 @@ jobs:
         with:
           name: channel
           path: channel
-      - name: Generate .SRCINFO in a pinned Arch container
-        run: |
-          set -euo pipefail
-          docker run --rm -v "$PWD/channel:/pkg" -w /pkg \
-            archlinux/archlinux:base-devel@sha256:c3953446016873a756fb7814f10087cac1634c127f7302e80c81c512da796d05 \
-            bash -c 'useradd -m b && chown -R b /pkg && su b -c "makepkg --printsrcinfo" > .SRCINFO'
-          test -s channel/.SRCINFO
+      - run: mv channel/bups.SRCINFO channel/.SRCINFO
       - name: Push through our own SSH clone
         env:
           AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
@@ -1250,7 +1315,7 @@ jobs:
       !cancelled()
       && needs.metadata.outputs.is_prerelease == 'false'
       && needs.stage.result == 'success'
-      && needs.publish-homebrew.result == 'success'
+      && needs.publish-homebrew.result == (vars.HOMEBREW_PUBLISHER == 'release-hub' && 'skipped' || 'success')
       && (needs.publish-aur.result == 'success' || needs.publish-aur.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
@@ -1272,3 +1337,87 @@ jobs:
           echo "prerelease=$pre latest=$latest"
           [ "$pre" = "false" ] || { echo "::error::$TAG is still marked as a prerelease"; exit 1; }
           [ "$latest" = "$TAG" ] || { echo "::error::latest is $latest, not $TAG"; exit 1; }
+
+  # Homebrew and AUR through metaneutrons/release-hub, each switched on by a
+  # repository variable: HOMEBREW_PUBLISHER or AUR_PUBLISHER = release-hub.
+  # After promote, because the hub accepts only a published stable release. A
+  # failure rolls nothing back; the channel keeps its previous version until
+  # the request is repeated.
+  request-hub:
+    name: Ask the release hub for Homebrew and AUR
+    needs: [metadata, promote]
+    if: >-
+      !cancelled()
+      && needs.promote.result == 'success'
+      && (vars.HOMEBREW_PUBLISHER == 'release-hub' || vars.AUR_PUBLISHER == 'release-hub')
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.metadata.outputs.tag }}
+    steps:
+      - name: Mint a token for the release hub
+        id: hub-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+        with:
+          client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
+          private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
+          owner: metaneutrons
+          repositories: release-hub
+          permission-actions: write
+      - name: Ask for the formula
+        id: homebrew
+        if: vars.HOMEBREW_PUBLISHER == 'release-hub'
+        env:
+          GH_TOKEN: ${{ steps.hub-token.outputs.token }}
+        run: |
+          gh workflow run publish-homebrew.yml --repo metaneutrons/release-hub --ref main \
+            -f project=bups -f tag="$TAG"
+      - name: Ask for the AUR package
+        id: aur
+        if: ${{ !cancelled() && vars.AUR_PUBLISHER == 'release-hub' }}
+        env:
+          GH_TOKEN: ${{ steps.hub-token.outputs.token }}
+        run: |
+          gh workflow run publish-aur.yml --repo metaneutrons/release-hub --ref main \
+            -f project=bups -f tag="$TAG"
+      # An accepted request proves nothing; what the public channels serve does.
+      - name: Wait until the tap carries exactly this formula
+        if: ${{ !cancelled() && steps.homebrew.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern bups.rb --output "$RUNNER_TEMP/formula.rb"
+          deadline=$(( SECONDS + 4800 ))
+          until gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/metaneutrons/homebrew-tap/contents/Formula/bups.rb?ref=main" > "$RUNNER_TEMP/tap.rb" \
+              && cmp -s "$RUNNER_TEMP/tap.rb" "$RUNNER_TEMP/formula.rb"; do
+            if [ "$SECONDS" -gt "$deadline" ]; then
+              echo "::error::the tap does not carry $TAG; see publish-homebrew.yml in metaneutrons/release-hub"
+              exit 1
+            fi
+            sleep 60
+          done
+      - name: Wait until the AUR serves exactly this package
+        if: ${{ !cancelled() && steps.aur.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern PKGBUILD --pattern bups.SRCINFO --dir "$RUNNER_TEMP/release"
+          deadline=$(( SECONDS + 1800 ))
+          until rm -rf "$RUNNER_TEMP/aur" \
+              && git clone --quiet --depth 1 https://aur.archlinux.org/bups.git "$RUNNER_TEMP/aur" \
+              && cmp -s "$RUNNER_TEMP/aur/PKGBUILD" "$RUNNER_TEMP/release/PKGBUILD" \
+              && cmp -s "$RUNNER_TEMP/aur/.SRCINFO" "$RUNNER_TEMP/release/bups.SRCINFO"; do
+            if [ "$SECONDS" -gt "$deadline" ]; then
+              echo "::error::the AUR does not serve $TAG; see publish-aur.yml in metaneutrons/release-hub"
+              exit 1
+            fi
+            sleep 60
+          done

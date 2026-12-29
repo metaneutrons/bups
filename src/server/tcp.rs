@@ -21,15 +21,13 @@
 //! closes. That is what an idle timeout is for: without one, a peer that opens
 //! a connection and sends nothing would hold the printer indefinitely.
 //!
-//! # Why volunteered status is logged but not forwarded mid-job
+//! # Why volunteered status is logged but not forwarded
 //!
-//! A raw port-9100 client sends a job and, at best, reads the answer at the
-//! end; label software in the wild sends and closes without ever reading.
+//! Label software in the wild sends a job and closes without ever reading.
 //! Bytes that arrive unread turn the client's close into an RST, and an RST
-//! discards everything still queued on the connection: a long job is then
-//! cut off mid-raster — a QL-570 with a 1 MB job received a third of it and
-//! wedged in the receiving phase. Volunteers are still parsed, so printer
-//! errors surface in the log.
+//! discards everything still queued on the connection: a QL-570 with a 1 MB
+//! job received a third of it and stopped mid-raster. A client therefore gets
+//! a status frame only when its own data asks for one, and at the end.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40,9 +38,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, instrument, trace, warn};
 
-use crate::config::{
-    RECOVER_AFTER_ABORT_S, TCP_BUFFER_SIZE, TCP_IDLE_TIMEOUT_S, TCP_MAX_CONNECTIONS,
-};
+use crate::config::{STATUS_REQUEST, TCP_BUFFER_SIZE, TCP_IDLE_TIMEOUT_S, TCP_MAX_CONNECTIONS};
 use crate::error::Result;
 use crate::status::Status;
 use crate::usb::Printer;
@@ -81,31 +77,20 @@ pub async fn serve(addr: &str, printer: Arc<Mutex<Option<Printer>>>) -> Result<(
     }
 }
 
-/// What the connection gave next, or why it will give nothing.
-enum Chunk {
-    /// Read this many bytes.
-    Data(usize),
-    /// The client closed the connection: the job ended as the client sent it.
-    Eof,
-    /// The client went silent for [`TCP_IDLE_TIMEOUT_S`]. A job it was in
-    /// the middle of is cut off mid-stream, like a connection lost.
-    Idle,
-}
-
-/// Read the next chunk, or why there will be none.
-async fn next_chunk(stream: &mut TcpStream, buf: &mut [u8]) -> Result<Chunk> {
+/// Read the next chunk, or `None` when the client is done or has gone quiet.
+async fn next_chunk(stream: &mut TcpStream, buf: &mut [u8]) -> Result<Option<usize>> {
     let idle = Duration::from_secs(TCP_IDLE_TIMEOUT_S);
     match tokio::time::timeout(idle, stream.read(buf)).await {
         Err(_) => {
             warn!(seconds = TCP_IDLE_TIMEOUT_S, "idle timeout, dropping");
-            Ok(Chunk::Idle)
+            Ok(None)
         }
         Ok(Err(e)) => Err(e.into()),
         Ok(Ok(0)) => {
             debug!("client disconnected");
-            Ok(Chunk::Eof)
+            Ok(None)
         }
-        Ok(Ok(n)) => Ok(Chunk::Data(n)),
+        Ok(Ok(n)) => Ok(Some(n)),
     }
 }
 
@@ -125,9 +110,8 @@ async fn handle_connection(
 
     // First read decides what this connection is. A text command is answered
     // without ever taking the printer, so a status query cannot block a job.
-    let n = match next_chunk(&mut stream, &mut buf).await? {
-        Chunk::Data(n) => n,
-        Chunk::Eof | Chunk::Idle => return Ok(()),
+    let Some(n) = next_chunk(&mut stream, &mut buf).await? else {
+        return Ok(());
     };
     if let Some(response) = handle_command(&buf[..n], &printer).await {
         let _ = stream.write_all(response.as_bytes()).await;
@@ -144,85 +128,47 @@ async fn handle_connection(
 
     let mut written = 0usize;
     let mut chunk = Some(n);
-    let mut aborted = false;
     while let Some(n) = chunk {
         if let Err(e) = p.write(&buf[..n]).await {
             error!(error = %e, "USB write failed");
             let _ = stream.write_all(b"ERROR: USB write failed\n").await;
-            aborted = true;
-            break;
+            return Ok(());
         }
         written += n;
 
-        // Status the printer volunteered, without asking for it. One short
-        // look, no retry loop: during a raster transfer there is nothing to
-        // read, and waiting for it would cost seconds per chunk. It is
-        // parsed for the log but not sent to the client: see the module
-        // comment, unread bytes turn a client's close into an RST.
-        if let Some(raw) = p.poll_status().await {
+        // A client that ends its data with a status request is waiting for the
+        // answer. Anything else gets one short look, no retry loop: during a
+        // raster transfer there is nothing to read, and waiting for it would
+        // cost seconds per chunk.
+        let asked = buf[..n].ends_with(&STATUS_REQUEST);
+        let status = if asked {
+            p.read_raw().await.ok()
+        } else {
+            p.poll_status().await
+        };
+        if let Some(raw) = status {
             if let Some(s) = Status::parse(raw, p.device().series()) {
                 debug!(status = %s, "printer status");
                 if s.has_error() {
                     warn!(errors = ?s.errors(), "printer error");
                 }
             }
+            if asked {
+                let _ = stream.write_all(&raw).await;
+                let _ = stream.flush().await;
+            }
         } else {
             trace!("no status pending");
         }
 
-        match next_chunk(&mut stream, &mut buf).await {
-            // A lost connection and a client that went quiet are both jobs
-            // cut off mid-stream; the recovery below deals with what that
-            // leaves behind.
-            Err(e) => {
-                warn!(error = %e, "connection lost mid-job");
-                aborted = true;
-                break;
-            }
-            Ok(Chunk::Idle) => {
-                aborted = true;
-                break;
-            }
-            Ok(Chunk::Eof) => chunk = None,
-            Ok(Chunk::Data(m)) => chunk = Some(m),
-        }
+        chunk = next_chunk(&mut stream, &mut buf).await?;
     }
 
-    if !aborted {
-        // End of job. Now that nothing else is in flight, asking is safe.
-        // A printer still printing the job does not answer, which is not an
-        // error: it was sent everything it was told to print.
-        debug!(bytes = written, "end of data, requesting final status");
-        if let Ok(raw) = p.read().await {
-            let _ = stream.write_all(&raw).await;
-            let _ = stream.flush().await;
-        }
-        return Ok(());
-    }
-
-    // The job was cut off mid-stream. The printer is in one of two states,
-    // and only its answer tells them apart: it received the whole job
-    // before the client aborted, and keeps printing until it answers, or it
-    // received half a raster, prints nothing and answers nothing forever.
-    // Wait out the first before resetting for the second, then send the same
-    // reset every open sends. The health loop remains the backstop.
-    debug!(
-        bytes = written,
-        "job aborted, waiting for the printer to answer"
-    );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(RECOVER_AFTER_ABORT_S);
-    loop {
-        match p.read().await {
-            Ok(_) => break,
-            Err(e) if tokio::time::Instant::now() >= deadline => {
-                warn!(error = %e, "printer unresponsive after an aborted job, re-initialising");
-                if let Err(e) = p.reinit().await {
-                    error!(error = %e, "printer did not take the reset, the health loop retries");
-                }
-                break;
-            }
-            Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
-        }
+    // End of job. Now that nothing else is in flight, asking is safe.
+    debug!(bytes = written, "job complete, requesting final status");
+    if let Ok(raw) = p.read().await {
+        let _ = stream.write_all(&raw).await;
+        let _ = stream.flush().await;
     }
 
     Ok(())
@@ -290,6 +236,8 @@ async fn handle_command(data: &[u8], printer: &Arc<Mutex<Option<Printer>>>) -> O
 )]
 mod tests {
     use super::*;
+    use crate::config::USB_READ_SIZE;
+    use crate::usb::sim::{ANSWER, Sim};
 
     /// No printer attached, which is all these tests need: the command path
     /// must answer without ever touching hardware.
@@ -356,5 +304,89 @@ mod tests {
             handle_command(&short, &no_printer()).await.is_some(),
             "64 bytes is still within the command window"
         );
+    }
+
+    /// Serve one connection from a simulated printer. The task ends when the
+    /// server is done with the connection.
+    async fn connect(sim: &Sim) -> (TcpStream, tokio::task::JoinHandle<()>) {
+        let printer = Arc::new(Mutex::new(Some(Printer::simulated(sim))));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(client, listener.accept());
+        let (server, _) = accepted.unwrap();
+        let task = tokio::spawn(async move {
+            let _ = handle_connection(server, printer).await;
+        });
+        (client.unwrap(), task)
+    }
+
+    /// Bytes nobody asked for turn the close of a client that does not read
+    /// into an RST, and the RST takes the rest of the job with it.
+    #[tokio::test]
+    async fn a_volunteered_status_never_reaches_the_client() {
+        let sim = Sim::default();
+        sim.state().volunteers = true;
+        let (mut client, task) = connect(&sim).await;
+        let job = vec![b'g'; 100_000];
+        client.write_all(&job).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(answer.len(), USB_READ_SIZE, "only the final status");
+        assert!(sim.state().received.starts_with(&job));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_asks_for_the_status_gets_it_at_once() {
+        let sim = Sim::default();
+        let (mut client, _task) = connect(&sim).await;
+        client.write_all(b"\x1b@\x1biS").await.unwrap();
+
+        // The client still holds its side open, waiting.
+        let mut answer = [0u8; USB_READ_SIZE];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut answer))
+            .await
+            .expect("no answer")
+            .unwrap();
+        assert_eq!(answer[USB_READ_SIZE - 1], ANSWER);
+    }
+
+    #[tokio::test]
+    async fn print_data_waits_for_a_busy_printer_but_a_status_request_does_not() {
+        let sim = Sim::default();
+        sim.state().busy = Duration::from_secs(10);
+        let printer = Printer::simulated(&sim);
+        assert!(printer.write(b"raster").await.is_ok());
+        assert_eq!(sim.state().received, b"raster");
+        assert!(printer.read().await.is_err());
+        assert_eq!(sim.state().received, b"raster", "the request was accepted");
+    }
+
+    /// The health loop needs the printer to notice the loss and reconnect.
+    #[tokio::test]
+    async fn an_unplugged_printer_is_released_at_once() {
+        let sim = Sim::default();
+        sim.state().unplugged = true;
+        let (mut client, task) = connect(&sim).await;
+        client.write_all(&[b'g'; 1000]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the printer is still held")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_aborted_job_releases_the_printer_at_once() {
+        let sim = Sim::default();
+        let (mut client, task) = connect(&sim).await;
+        client.write_all(&[b'g'; 1000]).await.unwrap();
+        client.set_zero_linger().unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the printer is still held")
+            .unwrap();
     }
 }

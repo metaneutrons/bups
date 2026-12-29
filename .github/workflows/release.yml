@@ -741,7 +741,7 @@ jobs:
       # Actions write only. The dispatch needs nothing else, and Contents
       # write -- what repository_dispatch would require -- is more than
       # knocking justifies. Installation scope is a live audit check; measured
-      # on 5 September 2026 it covers exactly metaneutrons/apt-archive.
+      # on 5 September 2026 it covers exactly metaneutrons/release-hub.
       - name: Mint a token from the archive dispatch App
         if: steps.channels.outputs.apt == 'true'
         id: archive-token
@@ -750,7 +750,7 @@ jobs:
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
           owner: metaneutrons
-          repositories: apt-archive
+          repositories: release-hub
           permission-actions: write
 
       - name: The archive workflow exists and is dispatchable
@@ -759,7 +759,7 @@ jobs:
           GH_TOKEN: ${{ steps.archive-token.outputs.token }}
         run: |
           set -euo pipefail
-          state=$(gh api repos/metaneutrons/apt-archive/actions/workflows/publish.yml --jq .state)
+          state=$(gh api repos/metaneutrons/release-hub/actions/workflows/publish.yml --jq .state)
           [ "$state" = "active" ] || {
             echo "::error::the archive publish workflow is $state, not active"; exit 1; }
           echo "::notice::archive reachable, publish.yml active"
@@ -1085,7 +1085,7 @@ jobs:
     env:
       VERSION: ${{ needs.metadata.outputs.version }}
       TAG: ${{ needs.metadata.outputs.tag }}
-      ARCHIVE_REPO: metaneutrons/apt-archive
+      ARCHIVE_REPO: metaneutrons/release-hub
       # base_url from the domain manifest. No project segment: since
       # shared-root-v1 every project of a domain shares pool/ and
       # dists/<suite>/ at the root, and render_archive.py rejects a manifest
@@ -1105,7 +1105,7 @@ jobs:
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
           owner: metaneutrons
-          repositories: apt-archive
+          repositories: release-hub
           permission-actions: write
 
       - name: Dispatch the publication

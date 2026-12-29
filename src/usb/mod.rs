@@ -6,6 +6,8 @@
 
 pub mod device;
 pub mod printer;
+#[cfg(test)]
+pub mod sim;
 
 pub use device::Device;
 pub use printer::{Printer, list_printers};

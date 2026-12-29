@@ -24,8 +24,8 @@ cargo = { level = "warn", priority = -1 }
 multiple_crate_versions = "allow"
 
 [dev-dependencies]
-# The command path is async, so its tests need a runtime. rt only: they do
-# not spawn tasks or touch the network.
+# The command path is async, so its tests need a runtime. rt only: one thread
+# is enough for them.
 tokio = { version = "1", features = ["rt", "macros"] }
 
 [build-dependencies]

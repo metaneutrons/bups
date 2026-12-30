@@ -1141,7 +1141,14 @@ jobs:
   notify-apt-archive:
     name: Tell the APT archive and check what it serves
     needs: [metadata, preflight, promote]
-    if: ${{ needs.metadata.outputs.is_prerelease == 'false' && needs.preflight.outputs.publish_apt == 'true' }}
+    # !cancelled() is required: without a status function GitHub also skips this
+    # job when a job further up was skipped, such as publish-aur when the
+    # release hub serves the AUR.
+    if: >-
+      !cancelled()
+      && needs.promote.result == 'success'
+      && needs.metadata.outputs.is_prerelease == 'false'
+      && needs.preflight.outputs.publish_apt == 'true'
     runs-on: ubuntu-24.04
     environment: release
     permissions:
